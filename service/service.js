@@ -29,24 +29,56 @@ service.register('start', function(message) {
 	});
 });
 
-var autostartScript = 
-`#!/bin/sh
-output=$(luna-send -n 1 "luna://org.webosbrew.inputhook.service/start" \'{}\')
+var dir = process.cwd() + '/inputhook';
 
-if echo "$output" | grep -q \'status unknown\'; then
-	/var/lib/webosbrew/init.d/inputhook &
-	exit
-fi
-
-if echo "$output" | grep -q \'errorText\'; then
-	rm -f /var/lib/webosbrew/init.d/inputhook
-fi`;
+var autostartScript = [
+	'#!/bin/sh',
+	'DIR="' + dir + '"',
+	'',
+	'if [ ! -f "$DIR/ezinject" ] || [ ! -f "$DIR/libinputhookpp.so" ]; then',
+	'\trm -f /var/lib/webosbrew/init.d/10-inputhook',
+	'\texit 0',
+	'fi',
+	'',
+	'if [ -f /tmp/inputhook ]; then',
+	'\texit 0',
+	'fi',
+	'',
+	'chmod 755 "$DIR/ezinject" 2>/dev/null',
+	'',
+	'pids=""',
+	'for p in /proc/[0-9]*; do',
+	'\t[ -r "$p/comm" ] && read -r comm < "$p/comm" 2>/dev/null || continue',
+	'\tcase "$comm" in',
+	'\t\tRELEASE|lginput2|micomservice|tvservice|testapp)',
+	'\t\t\tpid="${p#/proc/}"',
+	'\t\t\t: > "/tmp/lginput-hook-$comm.log"',
+	'\t\t\t"$DIR/ezinject" -l "/tmp/lginput-hook-$comm.log" "$pid" "$DIR/libinputhookpp.so" > "/tmp/ezinject-$comm.log" 2>&1 &',
+	'\t\t\tpids="$pids $!"',
+	'\t\t\t;;',
+	'\tesac',
+	'done',
+	'',
+	'if [ -n "$pids" ]; then',
+	'\tok=0',
+	'\tfor p in $pids; do',
+	'\t\tif wait "$p"; then',
+	'\t\t\tok=1',
+	'\t\tfi',
+	'\tdone',
+	'\tif [ "$ok" -eq 1 ]; then',
+	'\t\t: > /tmp/inputhook',
+	'\t\tluna-send -a org.webosbrew.inputhook -f -n 1 luna://com.webos.notification/createToast \'{"sourceId":"org.webosbrew.inputhook","message":"LG Input Hook active"}\' </dev/null >/dev/null 2>&1 &',
+	'\tfi',
+	'fi',
+	''
+].join('\n');
 
 service.register('autostart', function(message) {
 	try {
-		ensureDirectoryExistence('/var/lib/webosbrew/init.d/inputhook');
-		fs.writeFileSync('/var/lib/webosbrew/init.d/inputhook', autostartScript);
-		fs.chmodSync('/var/lib/webosbrew/init.d/inputhook', '755');
+		ensureDirectoryExistence('/var/lib/webosbrew/init.d/10-inputhook');
+		fs.writeFileSync('/var/lib/webosbrew/init.d/10-inputhook', autostartScript);
+		fs.chmodSync('/var/lib/webosbrew/init.d/10-inputhook', '755');
 		message.respond({
 			"returnValue": true,
 			"response": "Created autostart script."
@@ -71,16 +103,25 @@ var targets = fs.readdirSync("/proc").map(function(x) {
 	return x != null && targetNames.indexOf(x[1]) > -1;
 });
 
-var dir = process.cwd() + '/inputhook';
-
 fs.chmodSync(dir + '/ezinject', '777');
 
 if (!fs.existsSync('/tmp/inputhook')) {
-    for (var target of targets) {
-        fs.writeFileSync('/tmp/lginput-hook-' + target[1] + '.log', '');
-        child_process.exec(dir + '/ezinject ' + '-l ' + '/tmp/lginput-hook-' + target[1] + '.log ' + target[0] + ' ' + dir + '/libinputhookpp.so ' + '> /tmp/ezinject-' + target[1] + '.log 2>&1');
-    }
-    fs.writeFileSync('/tmp/inputhook', '');
+	var remaining = targets.length;
+	var anySuccess = false;
+	for (var target of targets) {
+		fs.writeFileSync('/tmp/lginput-hook-' + target[1] + '.log', '');
+		child_process.exec(dir + '/ezinject ' + '-l ' + '/tmp/lginput-hook-' + target[1] + '.log ' + target[0] + ' ' + dir + '/libinputhookpp.so ' + '> /tmp/ezinject-' + target[1] + '.log 2>&1', function(err) {
+			if (!err) anySuccess = true;
+			remaining--;
+			if (remaining === 0 && anySuccess) {
+				service.call("luna://com.webos.notification/createToast", {
+					sourceId: pkgInfo.name,
+					message: "LG Input Hook active"
+				}, function() {});
+			}
+		});
+	}
+	fs.writeFileSync('/tmp/inputhook', '');
 }
 
 var types = {
